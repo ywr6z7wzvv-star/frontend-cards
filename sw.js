@@ -1,7 +1,7 @@
 /* Service worker: makes the app work offline.
    Strategy: network first (so edits pushed to GitHub show up right away),
    falling back to the cache when offline or when the network is slow. */
-const CACHE = 'fe-cards-v12';
+const CACHE = 'fe-cards-v13';
 const ASSETS = [
   './',
   'index.html',
@@ -11,6 +11,7 @@ const ASSETS = [
   'data/experience.md',
   'data/questions.ru.md',
   'data/experience.ru.md',
+  'data/glam.json',
   'manifest.webmanifest',
   'icons/apple-touch-icon.png',
   'icons/icon-192.png',

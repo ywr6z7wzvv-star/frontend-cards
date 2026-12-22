@@ -9,6 +9,7 @@ let CAT_COUNT = {};
 let EXP = {};            // question id -> markdown story from data/experience.md
 let RU = {};             // question id -> { q, s, d } from data/questions.ru.md
 let EXP_RU = {};         // question id -> story from data/experience.ru.md
+let PLAN = null;         // interview plan from data/glam.json: { name, from, waves: [{ name, about, ids }] }
 const isRu = () => S.settings.lang === 'ru';
 // Text of a question field in the chosen language; falls back to English when not translated yet.
 function T(q, f) { return (isRu() && RU[q.id] && RU[q.id][f]) || q[f]; }
@@ -36,7 +37,7 @@ function defaults() {
     resetAt: 0,     // time of the last "reset progress" (for sync)
     runTs: 0,       // time of the last change to the ticket in progress (for sync)
     deal: null,     // which questions are in which ticket: { t: [[question id, ...], ...], ts }
-    settings: { theme: 'auto', details: false, exp: true, onlyExp: false, goal: 20, mode: 'smart', cats: null, view: 'cards', lang: 'en', off: ['vue'], knownCats: null },
+    settings: { theme: 'auto', details: false, exp: true, onlyExp: false, goal: 20, mode: 'smart', cats: null, view: 'cards', lang: 'en', off: ['vue'], knownCats: null, plan: false },
   };
 }
 let S = defaults();
@@ -309,10 +310,37 @@ function isWeak(id) {
   const c = card(id);
   return !!c && (c.fail + (c.doubt || 0)) > 0 && (c.okStreak || 0) < WEAK_EXIT_STREAK;
 }
+
+/* ---------- Interview plan ("Собес: Glam") ----------
+   data/glam.json lists the cards for one interview in waves, most important first.
+   While the plan is on, "Учить" shows only these cards (live coding included):
+   first every card of a wave once, in the file order, then the next wave opens.
+   "Once" means answered on or after `from`, so older progress doesn't skip a card,
+   and synced devices agree on what is done. Answers go into the common progress. */
+const planOn = () => !!PLAN && S.settings.plan;
+const inPlan = id => !!PLAN && PLAN.waves.some(w => w.ids.includes(id));
+function planDone(id) { const c = card(id); return !!c && (c.last || 0) >= PLAN.start; }
+// The wave being studied now; -1 when every card has been answered once.
+const planWave = () => PLAN.waves.findIndex(w => w.ids.some(id => !planDone(id)));
+// Ids of the waves that are open: all finished ones and the current one.
+function planOpenIds() {
+  const k = planWave();
+  return PLAN.waves.slice(0, k < 0 ? PLAN.waves.length : k + 1).flatMap(w => w.ids);
+}
+function pickPlan(cand) {
+  const now = Date.now(), wave = PLAN.waves[planWave()];
+  const todo = wave ? wave.ids.filter(id => !planDone(id)) : [];
+  const next = cand.find(q => todo.includes(q.id)) || BY_ID[todo[0]];   // `cand` keeps the file order
+  if (next && todo.length < wave.ids.length) return next;               // in the middle of a wave
+  const done = cand.filter(q => planDone(q.id));
+  const due = done.filter(q => card(q.id).due <= now).sort((a, b) => card(a.id).box - card(b.id).box || card(a.id).due - card(b.id).due);
+  return due[0] || next || done.sort((a, b) => card(a.id).due - card(b.id).due)[0] || cand[0];
+}
+
 function pool() {
   const cats = new Set(S.settings.cats);
-  let list = QS.filter(q => cats.has(q.cat) && isOn(q.cat));
-  if (S.settings.onlyExp) list = list.filter(q => EXP[q.id]);
+  let list = planOn() ? planOpenIds().map(id => BY_ID[id]) : QS.filter(q => cats.has(q.cat) && isOn(q.cat));
+  if (S.settings.onlyExp && !planOn()) list = list.filter(q => EXP[q.id]);
   const mode = S.settings.mode;
   if (mode === 'weak') list = list.filter(q => isWeak(q.id));
   if (mode === 'fav') list = list.filter(q => S.fav[q.id]);
@@ -327,6 +355,7 @@ function pickNext() {
   const fresh = list.length > lastShown.length + 1 ? list.filter(q => !recent.has(q.id)) : list.filter(q => q.id !== lastShown[lastShown.length - 1]);
   const cand = fresh.length ? fresh : list;
   if (S.settings.mode !== 'smart') return shuffle(cand.slice())[0];
+  if (planOn()) return pickPlan(cand);
   const now = Date.now();
   const due = cand.filter(q => { const c = card(q.id); return c && c.due <= now; });
   if (due.length) {
@@ -597,7 +626,7 @@ function metaRow(q) {
   return '<div class="card-meta"><span class="tag">' + esc(CAT_NAME[q.cat]) + '</span>' +
     (q.x ? '<span class="tag senior">Senior+</span>' : '') +
     (EXP[q.id] ? '<span class="tag has-exp" title="Есть история из опыта" aria-label="Есть история из опыта">💼</span>' : '') +
-    (isSearchOnly(q.cat) ? '' : boxDots(q.id)) + starBtn(q.id) + '</div>';
+    (isSearchOnly(q.cat) && !card(q.id) ? '' : boxDots(q.id)) + starBtn(q.id) + '</div>';
 }
 
 /* ---------- Views ---------- */
@@ -605,6 +634,7 @@ const view = $('#view');
 let current = null;       // current study card id
 let revealed = false;
 let forcedNext = null;
+let pinned = null;        // card opened with "Учить эту карточку": stays even if it isn't in the deck
 let detailsOpen = false;
 let animateNext = true;
 
@@ -636,18 +666,25 @@ function questionArticle(q, t) {
   return h;
 }
 
+function planChip() {
+  const k = planWave(), w = PLAN.waves[k];
+  return '<a class="chip" href="#/progress" title="' + esc(PLAN.name) + '">' +
+    (w ? esc(w.name) + ' · ' + w.ids.filter(planDone).length + ' из ' + w.ids.length : 'все волны пройдены') + '</a>';
+}
 function renderStudy() {
-  if (S.settings.view === 'tickets') { renderTickets(); animateNext = false; return; }
-  if (!current || !BY_ID[current] || !pool().some(q => q.id === current) && !forcedNext) {
+  const plan = planOn();
+  if (S.settings.view === 'tickets' && !plan) { renderTickets(); animateNext = false; return; }
+  if (!current || !BY_ID[current] || current !== pinned && !pool().some(q => q.id === current)) {
+    pinned = forcedNext;
     current = forcedNext || (pickNext() || {}).id || null;
     forcedNext = null; revealed = false; detailsOpen = S.settings.details;
   }
   const today = S.days[dayKey()] || 0, goal = S.settings.goal;
-  const modes = [['smart', 'Умный'], ['random', 'Случайно'], ['weak', 'Слабые'], ['fav', 'Избранное']];
+  const modes = [['smart', plan ? 'План' : 'Умный'], ['random', 'Случайно'], ['weak', 'Слабые'], ['fav', 'Избранное']];
   const selCats = S.settings.cats.filter(isOn).length, allOn = onCats().length;
-  let h = VIEW_SWITCH() + '<div class="toolbar"><div class="seg full" role="group" aria-label="Режим">' +
+  let h = (plan ? '' : VIEW_SWITCH()) + '<div class="toolbar"><div class="seg full" role="group" aria-label="Режим">' +
     modes.map(([m, l]) => '<button data-mode="' + m + '" aria-pressed="' + (S.settings.mode === m) + '">' + l + '</button>').join('') + '</div></div>';
-  h += '<div class="session"><button class="chip" data-open="cats">Темы: ' + (selCats === allOn ? 'все' : selCats + ' из ' + allOn) + (S.settings.onlyExp ? ' · 💼' : '') + ' ▾</button>' +
+  h += '<div class="session">' + (plan ? planChip() : '<button class="chip" data-open="cats">Темы: ' + (selCats === allOn ? 'все' : selCats + ' из ' + allOn) + (S.settings.onlyExp ? ' · 💼' : '') + ' ▾</button>') +
     '<span>' + today + ' / ' + goal + '</span><div class="goalbar" title="Цель на день"><div style="width:' + Math.min(100, today / goal * 100) + '%"></div></div><span>' + pool().length + ' в колоде</span></div>';
   if (!current) {
     const msg = S.settings.mode === 'fav' ? ['Избранное пусто', 'Отмечай сложные вопросы звёздочкой, чтобы гонять их отдельно.']
@@ -673,11 +710,12 @@ function nextCard() {
    Questions are dealt into ~20-question tickets. The deal is stored (and synced),
    so changes to the question set touch only the tickets they concern:
    - a question removed from questions.json simply disappears from its ticket;
-   - a new question goes to the smallest ticket (a new ticket opens when all are full);
+   - a new question goes to the last ticket (a new one opens when it's full);
    - switching a topic off only hides its questions, the deal itself doesn't change.
    The stored deal covers every question of every topic; TICKETS is what's visible now.
-   A ticket result counts only while the ticket has exactly the questions it was
-   passed with (`sig`), so a changed ticket starts fresh and the others keep theirs.
+   A ticket result counts only while the ticket has the questions it was passed with
+   (`sig`); questions deleted since then don't matter. A ticket that got a new question
+   starts fresh, the others keep their results.
    A ticket is passed only when every answer is "Знал". */
 const TICKET_SIZE = 20;
 let TICKETS = [];           // visible deal: [[question id, ...], ...]; ticket number = index + 1
@@ -728,12 +766,11 @@ function ensureDeal() {
   const inDeal = new Set(S.deal.t.flat());
   const missing = QS.filter(q => !isSearchOnly(q.cat) && !inDeal.has(q.id)).map(q => q.id).sort((a, b) => hash(a) - hash(b));
   if (missing.length) {
+    // Only the last ticket grows, so the results of all the others stay.
     const t = S.deal.t.map(x => x.slice());
     for (const id of missing) {
-      let i = 0;
-      t.forEach((x, j) => { if (x.length < t[i].length) i = j; });
-      if (t[i].length >= TICKET_SIZE + 5) { t.push([]); i = t.length - 1; }
-      t[i].push(id);
+      if (t[t.length - 1].length >= TICKET_SIZE) t.push([]);
+      t[t.length - 1].push(id);
     }
     S.deal = { t, ts: Date.now() };
     changed = true;
@@ -749,11 +786,18 @@ function buildTickets() {
 }
 function statsFor(key) {
   const t = S.tickets[key], ids = TICKETS[key - 1];
-  return t && ids && t.sig === sigOf(ids) ? t : null;
+  if (!t || !ids) return null;
+  if (t.sig === sigOf(ids)) return t;
+  // Maybe it was passed when some deleted questions were still there: try them back in.
+  const gone = S.deal.t[key - 1].filter(id => !BY_ID[id]).slice(0, 8);
+  for (let mask = 1; mask < 1 << gone.length; mask++) {
+    if (t.sig === sigOf(ids.concat(gone.filter((_, i) => mask >> i & 1)))) return t;
+  }
+  return null;
 }
 function runIsCurrent(run) {
   const ids = typeof run.key === 'number' && TICKETS[run.key - 1];
-  return !!ids && sigOf(ids) === sigOf(run.ids);
+  return !!ids && sigOf(ids) === sigOf(run.ids.filter(id => BY_ID[id]));
 }
 function runLabel(run) { return run.key === 'errors' ? 'Работа над ошибками' : runIsCurrent(run) ? 'Билет ' + run.key : 'Прошлый билет'; }
 // Questions answered wrong in the latest attempt of any ticket.
@@ -808,17 +852,18 @@ function finishTicket() {
   const run = S.run;
   run.done = true;
   if (!runIsCurrent(run)) return;   // the errors drill, or a ticket from an older deal
-  const ok = run.answers.filter(g => g === 2).length;
+  const left = run.ids.map((id, i) => [id, run.answers[i]]).filter(([id]) => BY_ID[id]);   // without deleted questions
+  const ok = left.filter(([, g]) => g === 2).length;
   const prev = statsFor(run.key) || { attempts: 0, best: 0, passed: false };
   S.tickets[run.key] = {
     attempts: prev.attempts + 1,
     best: Math.max(prev.best, ok),
     last: ok,
-    size: run.ids.length,
-    passed: prev.passed || ok === run.ids.length,
+    size: left.length,
+    passed: prev.passed || ok === left.length,
     ts: Date.now(),
-    sig: sigOf(run.ids),
-    mistakes: run.ids.filter((id, i) => run.answers[i] !== 2),
+    sig: sigOf(left.map(([id]) => id)),
+    mistakes: left.filter(([, g]) => g !== 2).map(([id]) => id),
   };
   saveTickets();
 }
@@ -870,7 +915,7 @@ function renderTicketResult() {
     '<p class="count-line">Знал ' + ok + ' · Сомневался ' + cnt(1) + ' · Не знал ' + cnt(0) + '</p>' +
     (t && !errors ? '<p class="count-line">Лучший результат ' + t.best + '/' + n + ' · попыток ' + t.attempts + '</p>' : '') +
     runDots({ ...run, i: -1 }) + '</div>';
-  const wrong = run.ids.map((id, i) => [id, run.answers[i]]).filter(([, g]) => g !== 2);
+  const wrong = run.ids.map((id, i) => [id, run.answers[i]]).filter(([id, g]) => g !== 2 && BY_ID[id]);
   if (wrong.length) {
     h += '<div class="section-title">' + (errors ? 'Ещё не выучены' : 'Ошибки') + ' · ' + wrong.length + '</div><div class="list">' +
       wrong.map(([id, g]) => '<a class="item" href="#/q/' + id + '"><span class="dot ' + (g === 0 ? 'weak' : 'learning') + '" aria-hidden="true"></span><span class="t">' + inline(T(BY_ID[id], 'q')) +
@@ -973,7 +1018,7 @@ function renderInterviewResults() {
 function renderDetail(id) {
   const q = BY_ID[id];
   if (!q) { location.replace('#/catalog'); return; }
-  const c = card(id), st = status(id), coding = isSearchOnly(q.cat);
+  const c = card(id), st = status(id), coding = isSearchOnly(q.cat) && !(planOn() && inPlan(id));
   let info = coding ? 'Задача для лайвкодинга: её нет в «Учить» и билетах, она находится поиском и в каталоге.' : STATUS_LABEL[st];
   if (c && !coding) info += ' · повторений: ' + c.seen + ' · следующее: ' + (c.due <= Date.now() ? 'сейчас' : 'через ' + fmtInterval(c.due - Date.now()));
   view.innerHTML = '<button class="back" data-act="back">‹ Назад</button>' +
@@ -985,6 +1030,17 @@ function renderDetail(id) {
     (coding ? '' : '<div class="detail-actions"><button class="btn primary" data-study="' + id + '">Учить эту карточку</button></div>') + '</article>';
 }
 
+// Per wave: "знаю" = the last answer since the plan started was "Знал".
+function planProgress() {
+  const now = planWave();
+  return '<div class="section-title">' + esc(PLAN.name) + '</div><div class="card">' + PLAN.waves.map((w, k) => {
+    const n = w.ids.length, done = w.ids.filter(planDone), know = done.filter(id => card(id).okStreak > 0).length;
+    const repeat = done.length - know, left = n - done.length;
+    return '<div class="catrow"><div class="top">' + esc(w.name) + ' — ' + esc(w.about) + '<span>' + (know === n ? '✓ ' : k === now ? 'сейчас · ' : '') + know + ' / ' + n + '</span></div>' +
+      '<div class="stack" aria-hidden="true"><div class="s-learned" style="width:' + know / n * 100 + '%"></div><div class="s-learning" style="width:' + repeat / n * 100 + '%"></div></div>' +
+      '<div class="legend"><span>знаю ' + know + '</span><span>повторить ' + repeat + '</span><span>осталось ' + left + '</span></div></div>';
+  }).join('') + '</div>';
+}
 function renderProgress() {
   const counts = { new: 0, weak: 0, learning: 0, learned: 0 };
   const qsOn = onQS();
@@ -993,7 +1049,8 @@ function renderProgress() {
   Object.values(S.cards).forEach(c => { reviews += c.seen; ok += c.ok; fail += c.fail; });
   const acc = ok + fail ? Math.round(ok / (ok + fail) * 100) + '%' : '—';
   const pct = n => (n / qsOn.length * 100) + '%';
-  let h = '<div class="stats">' +
+  let h = planOn() ? planProgress() + '<div class="section-title">Вся колода</div>' : '';
+  h += '<div class="stats">' +
     '<div class="stat"><b>' + counts.learned + '</b><span>выучено из ' + qsOn.length + '</span></div>' +
     '<div class="stat"><b>' + streak() + '</b><span>' + plural(streak(), 'день', 'дня', 'дней') + ' подряд</span></div>' +
     '<div class="stat"><b>' + reviews + '</b><span>всего повторений</span></div>' +
@@ -1036,7 +1093,10 @@ function renderSettings() {
   const codingCount = QS.filter(q => isSearchOnly(q.cat)).length;
   const install = isStandalone() ? '' :
     '<div class="card install"><b>Установи как приложение</b><p>В Safari нажми <strong>Поделиться</strong> → <strong>На экран «Домой»</strong>. Приложение откроется без панели браузера и будет работать офлайн.</p></div>';
-  view.innerHTML = install + '<div class="card">' +
+  const planCount = PLAN ? PLAN.waves.reduce((n, w) => n + w.ids.length, 0) : 0;
+  const plan = !PLAN ? '' : '<div class="card"><div class="setting"><div class="l">' + esc(PLAN.name) + '<small>В «Учить» только карточки к этому собесу: ' + planCount + ' ' + plural(planCount, 'карточка', 'карточки', 'карточек') + ' в ' + PLAN.waves.length + ' волнах, сначала самые важные. Билеты и темы вернутся, когда выключишь.</small></div>' +
+    '<button class="switch" role="switch" data-toggle="plan" aria-checked="' + S.settings.plan + '" aria-label="' + esc(PLAN.name) + '"></button></div></div>';
+  view.innerHTML = install + plan + '<div class="card">' +
     '<div class="setting"><div class="l">Тема</div><div class="seg" role="group" aria-label="Тема">' + themes.map(([t, l]) => '<button data-theme-set="' + t + '" aria-pressed="' + (S.settings.theme === t) + '">' + l + '</button>').join('') + '</div></div>' +
     '<div class="setting"><div class="l">Цель на день<small>Карточек в день</small></div><div class="seg" role="group" aria-label="Цель">' + goals.map(g => '<button data-goal="' + g + '" aria-pressed="' + (S.settings.goal === g) + '">' + g + '</button>').join('') + '</div></div>' +
     '<div class="setting"><div class="l">Сразу показывать подробный ответ<small>Иначе сначала только short answer</small></div><button class="switch" role="switch" data-toggle="details" aria-checked="' + S.settings.details + '" aria-label="Подробный ответ"></button></div>' +
@@ -1500,6 +1560,11 @@ document.addEventListener('click', async e => {
     const y = window.scrollY; renderSettings(); window.scrollTo(0, y);
     return;
   }
+  if (d.toggle === 'plan') {
+    S.settings.plan = !S.settings.plan; S.settings.mode = 'smart';
+    saveSettings(); current = null; lastShown = []; renderSettings();
+    return;
+  }
   if (d.toggle === 'details' || d.toggle === 'exp') { S.settings[d.toggle] = !S.settings[d.toggle]; saveSettings(); renderSettings(); return; }
   if (d.act === 'export') {
     let code = '';
@@ -1586,10 +1651,18 @@ document.addEventListener('keydown', e => {
 });
 
 /* ---------- Boot ---------- */
+// Cards that aren't in questions.json are skipped, so the plan may mention ones not written yet.
+function parsePlan(p) {
+  if (!p || !Array.isArray(p.waves)) return null;
+  const missing = p.waves.flatMap(w => w.ids).filter(id => !BY_ID[id]);
+  if (missing.length) console.warn('glam.json: no such cards yet', missing);
+  const waves = p.waves.map(w => ({ ...w, ids: w.ids.filter(id => BY_ID[id]) })).filter(w => w.ids.length);
+  return waves.length ? { name: p.name, start: new Date(p.from + 'T00:00:00').getTime() || 0, waves } : null;
+}
 async function loadData() {
   const opt = url => fetch(url).then(r => (r.ok ? r : null)).catch(() => null);
-  const [qRes, eRes, ruRes, eRuRes] = await Promise.all([
-    fetch('data/questions.json'), opt('data/experience.md'), opt('data/questions.ru.md'), opt('data/experience.ru.md'),
+  const [qRes, eRes, ruRes, eRuRes, planRes] = await Promise.all([
+    fetch('data/questions.json'), opt('data/experience.md'), opt('data/questions.ru.md'), opt('data/experience.ru.md'), opt('data/glam.json'),
   ]);
   if (!qRes.ok) throw new Error('questions.json: HTTP ' + qRes.status);
   DATA = await qRes.json();
@@ -1601,6 +1674,7 @@ async function loadData() {
   EXP = eRes ? parseExperience(await eRes.text()) : {};
   RU = ruRes ? parseRuQuestions(await ruRes.text()) : {};
   EXP_RU = eRuRes ? parseExperience(await eRuRes.text()) : {};
+  PLAN = planRes ? parsePlan(await planRes.json().catch(() => null)) : null;
   const unknown = Object.keys(EXP).filter(id => !BY_ID[id]);
   if (unknown.length) console.warn('experience.md: unknown question ids', unknown);
 }
