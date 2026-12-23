@@ -322,10 +322,12 @@ const inPlan = id => !!PLAN && PLAN.waves.some(w => w.ids.includes(id));
 function planDone(id) { const c = card(id); return !!c && (c.last || 0) >= PLAN.start; }
 // The wave being studied now; -1 when every card has been answered once.
 const planWave = () => PLAN.waves.findIndex(w => w.ids.some(id => !planDone(id)));
-// Ids of the waves that are open: all finished ones and the current one.
-function planOpenIds() {
+// "План" and "Случайно" work with the current wave only; "Слабые" and "Избранное"
+// with every open one: the finished waves and the current one.
+const planAllOpen = () => planWave() < 0 || S.settings.mode === 'weak' || S.settings.mode === 'fav';
+function planIds() {
   const k = planWave();
-  return PLAN.waves.slice(0, k < 0 ? PLAN.waves.length : k + 1).flatMap(w => w.ids);
+  return planAllOpen() ? PLAN.waves.slice(0, k < 0 ? PLAN.waves.length : k + 1).flatMap(w => w.ids) : PLAN.waves[k].ids;
 }
 // Repeating one wave (the button under it on "Прогресс", mode "repeat0", "repeat1", ...):
 // its cards whose last answer was not "Знал", in a circle until all of them are known.
@@ -339,21 +341,24 @@ function pickRepeat(list) {
   const at = q => Math.max(card(q.id).last, skippedAt[q.id] || 0);
   return list.slice().sort((a, b) => at(a) - at(b))[0] || null;
 }
+// The current wave goes first, in the file order; nothing from finished waves gets in between
+// (they have their own "Повторить" button). When every wave is done: usual spaced repetition.
 function pickPlan(cand) {
   const now = Date.now(), wave = PLAN.waves[planWave()];
-  const todo = wave ? wave.ids.filter(id => !planDone(id)) : [];
-  const next = cand.find(q => todo.includes(q.id)) || BY_ID[todo[0]];   // `cand` keeps the file order
-  if (next && todo.length < wave.ids.length) return next;               // in the middle of a wave
-  const done = cand.filter(q => planDone(q.id));
-  const due = done.filter(q => card(q.id).due <= now).sort((a, b) => card(a.id).box - card(b.id).box || card(a.id).due - card(b.id).due);
-  return due[0] || next || done.sort((a, b) => card(a.id).due - card(b.id).due)[0] || cand[0];
+  if (wave) {
+    const todo = wave.ids.filter(id => !planDone(id));
+    return cand.find(q => todo.includes(q.id)) || BY_ID[todo[0]];   // `cand` keeps the file order
+  }
+  const byDue = (a, b) => card(a.id).due - card(b.id).due;
+  const due = cand.filter(q => card(q.id).due <= now).sort((a, b) => card(a.id).box - card(b.id).box || byDue(a, b));
+  return due[0] || cand.slice().sort(byDue)[0];
 }
 
 function pool() {
   const repeat = repeatWave();
   if (repeat) return repeatIds(repeat).map(id => BY_ID[id]);
   const cats = new Set(S.settings.cats);
-  let list = planOn() ? planOpenIds().map(id => BY_ID[id]) : QS.filter(q => cats.has(q.cat) && isOn(q.cat));
+  let list = planOn() ? planIds().map(id => BY_ID[id]) : QS.filter(q => cats.has(q.cat) && isOn(q.cat));
   if (S.settings.onlyExp && !planOn()) list = list.filter(q => EXP[q.id]);
   const mode = S.settings.mode;
   if (mode === 'weak') list = list.filter(q => isWeak(q.id));
@@ -686,7 +691,7 @@ function planChip() {
   if (repeat) return '<button class="chip" data-mode="smart" aria-label="Закончить повтор и вернуться к плану">Повтор: ' + esc(repeat.name) + ' ✕</button>';
   const k = planWave(), w = PLAN.waves[k];
   return '<a class="chip" href="#/progress" title="' + esc(PLAN.name) + '">' +
-    (w ? esc(w.name) + ' · ' + w.ids.filter(planDone).length + ' из ' + w.ids.length : 'все волны пройдены') + '</a>';
+    (w && k && planAllOpen() ? 'Волны 0–' + k : w ? esc(w.name) + ' · ' + w.ids.filter(planDone).length + ' из ' + w.ids.length : 'все волны пройдены') + '</a>';
 }
 function renderStudy() {
   const plan = planOn();
