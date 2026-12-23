@@ -327,6 +327,18 @@ function planOpenIds() {
   const k = planWave();
   return PLAN.waves.slice(0, k < 0 ? PLAN.waves.length : k + 1).flatMap(w => w.ids);
 }
+// Repeating one wave (the button under it on "Прогресс", mode "repeat0", "repeat1", ...):
+// its cards whose last answer was not "Знал", in a circle until all of them are known.
+const repeatIds = w => w.ids.filter(id => planDone(id) && !(card(id).okStreak > 0));
+function repeatWave() {
+  const m = planOn() && /^repeat(\d+)$/.exec(S.settings.mode);
+  return m && PLAN.waves[+m[1]] || null;
+}
+let skippedAt = {};   // question id -> when it was skipped, so a skipped card goes to the end of the circle
+function pickRepeat(list) {
+  const at = q => Math.max(card(q.id).last, skippedAt[q.id] || 0);
+  return list.slice().sort((a, b) => at(a) - at(b))[0] || null;
+}
 function pickPlan(cand) {
   const now = Date.now(), wave = PLAN.waves[planWave()];
   const todo = wave ? wave.ids.filter(id => !planDone(id)) : [];
@@ -338,6 +350,8 @@ function pickPlan(cand) {
 }
 
 function pool() {
+  const repeat = repeatWave();
+  if (repeat) return repeatIds(repeat).map(id => BY_ID[id]);
   const cats = new Set(S.settings.cats);
   let list = planOn() ? planOpenIds().map(id => BY_ID[id]) : QS.filter(q => cats.has(q.cat) && isOn(q.cat));
   if (S.settings.onlyExp && !planOn()) list = list.filter(q => EXP[q.id]);
@@ -351,6 +365,7 @@ let lastShown = [];
 function pickNext() {
   const list = pool();
   if (!list.length) return null;
+  if (repeatWave()) return pickRepeat(list);
   const recent = new Set(lastShown);
   const fresh = list.length > lastShown.length + 1 ? list.filter(q => !recent.has(q.id)) : list.filter(q => q.id !== lastShown[lastShown.length - 1]);
   const cand = fresh.length ? fresh : list;
@@ -667,6 +682,8 @@ function questionArticle(q, t) {
 }
 
 function planChip() {
+  const repeat = repeatWave();
+  if (repeat) return '<button class="chip" data-mode="smart" aria-label="Закончить повтор и вернуться к плану">Повтор: ' + esc(repeat.name) + ' ✕</button>';
   const k = planWave(), w = PLAN.waves[k];
   return '<a class="chip" href="#/progress" title="' + esc(PLAN.name) + '">' +
     (w ? esc(w.name) + ' · ' + w.ids.filter(planDone).length + ' из ' + w.ids.length : 'все волны пройдены') + '</a>';
@@ -685,8 +702,12 @@ function renderStudy() {
   let h = (plan ? '' : VIEW_SWITCH()) + '<div class="toolbar"><div class="seg full" role="group" aria-label="Режим">' +
     modes.map(([m, l]) => '<button data-mode="' + m + '" aria-pressed="' + (S.settings.mode === m) + '">' + l + '</button>').join('') + '</div></div>';
   h += '<div class="session">' + (plan ? planChip() : '<button class="chip" data-open="cats">Темы: ' + (selCats === allOn ? 'все' : selCats + ' из ' + allOn) + (S.settings.onlyExp ? ' · 💼' : '') + ' ▾</button>') +
-    '<span>' + today + ' / ' + goal + '</span><div class="goalbar" title="Цель на день"><div style="width:' + Math.min(100, today / goal * 100) + '%"></div></div><span>' + pool().length + ' в колоде</span></div>';
+    '<span>' + today + ' / ' + goal + '</span><div class="goalbar" title="Цель на день"><div style="width:' + Math.min(100, today / goal * 100) + '%"></div></div><span>' + pool().length + (repeatWave() ? ' осталось' : ' в колоде') + '</span></div>';
   if (!current) {
+    if (repeatWave()) {
+      view.innerHTML = h + '<div class="card empty"><h2>Всё повторено</h2><p>На каждую карточку этой волны последний ответ — «Знал».</p><button class="btn primary" data-mode="smart">Вернуться к плану</button></div>';
+      return;
+    }
     const msg = S.settings.mode === 'fav' ? ['Избранное пусто', 'Отмечай сложные вопросы звёздочкой, чтобы гонять их отдельно.']
       : S.settings.mode === 'weak' ? ['Слабых карточек нет', 'Сюда попадают вопросы, где ты ответил «Не знал» или «Сомневался». Вопрос уходит отсюда после ' + WEAK_EXIT_STREAK + ' «Знал» подряд.']
       : ['Колода пуста', 'Выбери хотя бы одну тему.'];
@@ -1034,11 +1055,12 @@ function renderDetail(id) {
 function planProgress() {
   const now = planWave();
   return '<div class="section-title">' + esc(PLAN.name) + '</div><div class="card">' + PLAN.waves.map((w, k) => {
-    const n = w.ids.length, done = w.ids.filter(planDone), know = done.filter(id => card(id).okStreak > 0).length;
-    const repeat = done.length - know, left = n - done.length;
+    const n = w.ids.length, done = w.ids.filter(planDone), repeat = repeatIds(w).length;
+    const know = done.length - repeat, left = n - done.length;
     return '<div class="catrow"><div class="top">' + esc(w.name) + ' — ' + esc(w.about) + '<span>' + (know === n ? '✓ ' : k === now ? 'сейчас · ' : '') + know + ' / ' + n + '</span></div>' +
       '<div class="stack" aria-hidden="true"><div class="s-learned" style="width:' + know / n * 100 + '%"></div><div class="s-learning" style="width:' + repeat / n * 100 + '%"></div></div>' +
-      '<div class="legend"><span>знаю ' + know + '</span><span>повторить ' + repeat + '</span><span>осталось ' + left + '</span></div></div>';
+      '<div class="legend"><span>знаю ' + know + '</span><span>повторить ' + repeat + '</span><span>осталось ' + left + '</span></div>' +
+      (repeat ? '<button class="btn repeat" data-repeat="' + k + '">Повторить ' + repeat + '</button>' : '') + '</div>';
   }).join('') + '</div>';
 }
 function renderProgress() {
@@ -1529,10 +1551,11 @@ document.addEventListener('click', async e => {
   if (d.act === 'trandom') { startTicket(randomTicketKey()); return; }
   if (d.act === 'terrors') { startTicket('errors'); return; }
   if (d.act === 'tretry') { startTicket(S.run.key); return; }
-  if (d.act === 'skip') { nextCard(); return; }
+  if (d.act === 'skip') { skippedAt[current] = Date.now(); nextCard(); return; }
   if (d.act === 'details') { detailsOpen = !detailsOpen; renderStudy(); return; }
   if (d.grade) { grade(current, +d.grade); nextCard(); return; }
   if (d.mode) { S.settings.mode = d.mode; saveSettings(); current = null; lastShown = []; renderStudy(); return; }
+  if (d.repeat) { S.settings.mode = 'repeat' + d.repeat; saveSettings(); current = null; skippedAt = {}; location.hash = '#/study'; return; }
   if (d.open === 'cats') { openCats(); return; }
   if (d.cat) { catFilter = d.cat; renderCatalog(); return; }
   if (d.peek) {
